@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { createAssistantMessageEventStream, type AssistantMessage, type Context } from '@earendil-works/pi-ai';
 import { ModelRegistry, ModelRuntime } from '@earendil-works/pi-coding-agent';
 import { createCompressor } from '../src/compactor.ts';
-import { createCompressor as coreCompressor } from '../src/core/compactor.ts';
+import { createCompressor as coreCompressor, retryDelay, RETRY_ATTEMPTS } from '../src/core/compactor.ts';
 import { COMPACT } from '../src/core/prompts.ts';
 import { Refused } from '../src/core/memory.ts';
 import { emptyUsage } from '../src/usage.ts';
@@ -126,6 +126,17 @@ test('an error that is not transient surfaces at once, and a transient one after
   for (let i = 1; i <= 3; i++) { await settle(); calls[i].fail('terminated'); }
   assert.equal(await dropped, 'terminated');
   assert.equal(calls.length, 4);
+});
+
+test('a transient error is asked again on a doubling backoff, not a second later', () => {
+  // A refused ask (a 429) lands in the same window that is already spent: the next one waits, and waits longer each time.
+  const waits = [0, 1, 2].map(retry => retryDelay(retry));
+  assert.deepEqual(waits.map(w => w >= 4_000 && w <= 6_000), [true, false, false], `first wait ${waits[0]}ms`);
+  assert.ok(waits[1] >= 8_000 && waits[1] <= 12_000, `second wait ${waits[1]}ms`);
+  assert.ok(waits[2] >= 16_000 && waits[2] <= 24_000, `third wait ${waits[2]}ms`);
+  const capped = retryDelay(10);
+  assert.ok(capped >= 48_000 && capped <= 72_000, `capped at a minute, within the spread: ${capped}ms`);
+  assert.equal(RETRY_ATTEMPTS, 3);
 });
 
 test('a provider stop that names a network error is asked again, and never kept as a refusal', { timeout: 5000 }, async () => {

@@ -9,6 +9,14 @@ export const CAP = 30_000;
 export const SOURCE = 100_000;
 /** The most characters one zoom into a message returns, so a page stays under the tool output CAP instead of losing its middle. */
 export const PAGE = 25_000;
+/** The longest a summary that keeps failing waits before it is tried again: a limit refuses for a window, so retrying past this
+ * only feeds the storm. */
+export const RETRY_MAX_MS = 5 * 60_000;
+/** How long a summary that has failed `failures` times waits: `base` doubled per failure, capped at `max`, and spread ±20% so
+ * summaries that failed together do not all come back in lockstep. The first wait is `base`, as before. */
+export function retryBackoff(base: number, failures: number, max = RETRY_MAX_MS) {
+  return Math.round(Math.min(max, base * 2 ** failures) * (0.8 + Math.random() * 0.4));
+}
 export const KINDS = ['user', 'talk', 'tool', 'echo', 'note', 'work'] as const;
 export type Kind = typeof KINDS[number];
 /** Marks an entry as imported history: the summarizer treats it as historical, not as a new request. `source` is a label the host
@@ -141,6 +149,8 @@ export class Memory {
   private readonly controller = new AbortController();
   private readonly busy = new Map<number, Promise<void>>();
   private readonly retryAt = new Map<number, number>();
+  /** Failures since a part last built or was reset, so its next retry waits longer each time (`retryBackoff`). */
+  private readonly failures = new Map<number, number>();
   private readonly reported = new Set<number>();
   /** Messages without their node, and merges whose halves are built, oldest first, so the scheduler never scans the tree for work (recipe §4). */
   private readonly unbuilt = new Set<number>();
@@ -310,8 +320,11 @@ export class Memory {
         if (this.stopped) return;
         this.lastError = error instanceof Error ? error.message : String(error);
         if (!this.reported.has(id)) { this.reported.add(id); this.warn(`Compactor ${start(part)}+${2 ** part.l}: ${this.lastError}`); }
-        this.retryAt.set(id, Date.now() + this.retryMs);
-        if (!this.retryTimer) this.retryTimer = setTimeout(() => { this.retryTimer = undefined; this.schedule(); }, this.retryMs);
+        const failures = this.failures.get(id) ?? 0;
+        this.failures.set(id, failures + 1);
+        const wait = retryBackoff(this.retryMs, failures);
+        this.retryAt.set(id, Date.now() + wait);
+        if (!this.retryTimer) this.retryTimer = setTimeout(() => { this.retryTimer = undefined; this.schedule(); }, wait);
       // Schedule before telling waiters, so a turn never mistakes the gap before the next pump for a stall.
       }).finally(() => { this.busy.delete(id); this.schedule(); this.emit(); });
       this.busy.set(id, promise);
@@ -360,7 +373,7 @@ export class Memory {
     // A failed node write fails the build, which is retried.
     const written = this.enqueue(this.keeping(this.unsaved.summaries, key(part), text, () => this.store.appendNode(node)), error => { throw error; });
     if (written) await written;
-    this.tree.set(key(part), { ...part, size: node.size }); this.retryAt.delete(key(part)); this.merges.delete(key(part)); this.queueParent(part);
+    this.tree.set(key(part), { ...part, size: node.size }); this.retryAt.delete(key(part)); this.failures.delete(key(part)); this.merges.delete(key(part)); this.queueParent(part);
     if (!part.l) { this.unbuilt.delete(part.i); this.chat.built(part.i); this.compaction.built(part.i); }
     if (!this.retryAt.size) this.lastError = undefined;
     if (this.fit()) this.save();
@@ -469,7 +482,8 @@ export class Memory {
   }
 }
 
-/** `jobs`: summaries built at once (8). `retryMs`: how long a failed summary waits before it is tried again. */
+/** `jobs`: summaries built at once (8). `retryMs`: how long a failed summary first waits before it is tried again; the wait
+ * doubles per failure, up to `RETRY_MAX_MS`. */
 export interface MemoryOptions { warn?: (s: string) => void; budget?: number; jobs?: number; retryMs?: number }
 /** Loads a store and opens its memory. */
 export async function openMemory(store: Store, compress: Compressor, { warn, budget, jobs, retryMs }: MemoryOptions = {}) {

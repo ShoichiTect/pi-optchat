@@ -8,7 +8,7 @@ import { once } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Memory } from '../src/memory.ts';
-import { Refused, cap, CAP, SOURCE, NODE, start, end, bytes, mostDue, type Compression, type Part } from '../src/core/memory.ts';
+import { Refused, retryBackoff, cap, CAP, SOURCE, NODE, start, end, bytes, mostDue, type Compression, type Part } from '../src/core/memory.ts';
 import { appendJson, localDay } from '../src/store.ts';
 import { lockProfile } from '../src/profiles.ts';
 import { splitView, cachePayload } from '../src/core/cache.ts';
@@ -638,6 +638,33 @@ test('a node the model refuses or leaves empty keeps the start of its source ins
     assert.ok(calls[2].source.length <= SOURCE);
     assert.ok(memory.node({ l: 1, i: 0 }), 'the refused leaves still merge');
     assert.deepEqual(warnings.map(w => w.split(':')[0]), ['Compactor 0+1', 'Compactor 1+1']);
+  } finally { await memory.close(); removeDir(dir); }
+});
+
+test('a summary that keeps failing waits longer each time, so a rate limit is not fed', async () => {
+  // A 429 refuses for a window: asking every 10 seconds inside it only spends what the window has left.
+  for (const failures of [0, 1, 2, 3]) {
+    const wait = retryBackoff(1_000, failures);
+    assert.ok(wait >= 800 * 2 ** failures && wait <= 1_200 * 2 ** failures, `${failures} failures: ${wait}ms`);
+  }
+  const capped = retryBackoff(1_000, 20);
+  assert.ok(capped >= 240_000 && capped <= 360_000, `capped at 5 minutes, within the spread: ${capped}ms`);
+
+  // In a memory: the first retry waits retryMs, the second twice that.
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-backoff-'));
+  let attempts = 0;
+  const memory = new Memory(dir, async () => { attempts++; throw new Error('429: rate_limit_error'); }, () => {}, 128000, 1, 100);
+  try {
+    const retryIn = () => memory.progress().retryIn;
+    memory.append('user', 'large message '.repeat(100));
+    await memory.settle(AbortSignal.timeout(2000));
+    assert.equal(attempts, 1);
+    const first = retryIn();
+    assert.ok(first !== undefined && first >= 70 && first <= 130, `first wait ${first}ms`);
+    for (const deadline = Date.now() + 2000; !(attempts >= 2 && retryIn() !== undefined) && Date.now() < deadline;)
+      await new Promise(r => setTimeout(r, 5));
+    const second = retryIn();
+    assert.ok(second !== undefined && second >= 140 && second <= 250, `second wait ${second}ms`);
   } finally { await memory.close(); removeDir(dir); }
 });
 

@@ -43,14 +43,27 @@ const sleep = (ms: number, signal?: AbortSignal) => new Promise<void>((resolve, 
 });
 /** Whether a failed reply is worth asking again: pi-ai's `isRetryableAssistantError`, passed in by the host. */
 export type Retryable = (reply: AssistantMessage) => boolean;
-/** Pi's agent loop retries a dropped connection itself; streamSimple doesn't, so a transient error is asked again before it surfaces. */
+/** What a retry waits, before the spread: a limit that was just refused (a 429) is refused again if the next ask lands a second
+ * later, in the same window that is already spent, and that is how one refusal becomes a storm. */
+export const RETRY_BASE_MS = 5_000;
+export const RETRY_MAX_MS = 60_000;
+/** Retries after the first ask, when the host gives no schedule of its own: 5s, 10s, 20s. */
+export const RETRY_ATTEMPTS = 3;
+/** The wait before retry `retry` (0-based): exponential from `RETRY_BASE_MS`, capped at `RETRY_MAX_MS`, and spread ±20% so calls
+ * that hit the same limit do not all come back in lockstep. */
+export function retryDelay(retry: number) {
+  return Math.round(Math.min(RETRY_MAX_MS, RETRY_BASE_MS * 2 ** retry) * (0.8 + Math.random() * 0.4));
+}
+/** Pi's agent loop retries a dropped connection itself; streamSimple doesn't, so a transient error is asked again before it surfaces.
+ * `delays` is the schedule; without one, `retryDelay`'s backoff (`RETRY_ATTEMPTS` retries). */
 export async function retryTransient(ask: () => Promise<AssistantMessage>, onReply: (reply: AssistantMessage) => void, retryable: Retryable,
-  delays: readonly number[] = [1000, 2000], signal?: AbortSignal) {
+  delays?: readonly number[], signal?: AbortSignal) {
+  const tries = delays?.length ?? RETRY_ATTEMPTS;
   for (let retry = 0; ; retry++) {
     const reply = await ask();
     onReply(reply);
-    if (retry >= delays.length || !retryable(reply)) return reply;
-    await sleep(delays[retry], signal);
+    if (retry >= tries || !retryable(reply)) return reply;
+    await sleep(delays?.[retry] ?? retryDelay(retry), signal);
   }
 }
 
